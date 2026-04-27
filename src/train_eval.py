@@ -9,6 +9,7 @@ import numpy as np
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report
 import matplotlib.pyplot as plt
 import seaborn as sns
+from transformers import get_linear_schedule_with_warmup
 
 from .bert_model import MultiAspectSentimentModel
 from .data_processing import DataProcessor
@@ -64,7 +65,6 @@ class Trainer:
         
         self.optimizer = optim.AdamW(optimizer_grouped_parameters, lr=self.learning_rate)
         
-        from transformers import get_linear_schedule_with_warmup
         num_warmup_steps = int(num_training_steps * self.warmup_ratio)
         
         self.scheduler = get_linear_schedule_with_warmup(
@@ -139,15 +139,17 @@ class Trainer:
                 
                 predictions = torch.argmax(logits, dim=-1)
                 
-                labels_flat = labels.view(-1)
-                predictions_flat = predictions.unsqueeze(1).expand_as(labels).reshape(-1)
-                
-                valid_mask = labels_flat != -100
-                valid_labels = labels_flat[valid_mask].cpu().numpy()
-                valid_predictions = predictions_flat[valid_mask].cpu().numpy()
-                
-                all_labels.extend(valid_labels)
-                all_predictions.extend(valid_predictions)
+                batch_size = labels.size(0)
+                for i in range(batch_size):
+                    sample_labels = labels[i]
+                    valid_mask = sample_labels != -100
+                    valid_sample_labels = sample_labels[valid_mask]
+                    
+                    if len(valid_sample_labels) > 0:
+                        sample_prediction = predictions[i]
+                        for label in valid_sample_labels:
+                            all_labels.append(label.item())
+                            all_predictions.append(sample_prediction.item())
         
         avg_loss = total_loss / len(val_loader)
         
@@ -238,15 +240,17 @@ class Trainer:
                 
                 predictions = torch.argmax(logits, dim=-1)
                 
-                labels_flat = labels.view(-1)
-                predictions_flat = predictions.unsqueeze(1).expand_as(labels).reshape(-1)
-                
-                valid_mask = labels_flat != -100
-                valid_labels = labels_flat[valid_mask].cpu().numpy()
-                valid_predictions = predictions_flat[valid_mask].cpu().numpy()
-                
-                all_labels.extend(valid_labels)
-                all_predictions.extend(valid_predictions)
+                batch_size = labels.size(0)
+                for i in range(batch_size):
+                    sample_labels = labels[i]
+                    valid_mask = sample_labels != -100
+                    valid_sample_labels = sample_labels[valid_mask]
+                    
+                    if len(valid_sample_labels) > 0:
+                        sample_prediction = predictions[i]
+                        for label in valid_sample_labels:
+                            all_labels.append(label.item())
+                            all_predictions.append(sample_prediction.item())
         
         avg_loss = total_loss / len(test_loader)
         

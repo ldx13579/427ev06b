@@ -117,14 +117,26 @@ class BertAspectSentimentModel(BertPreTrainedModel):
             loss_fct = nn.CrossEntropyLoss(ignore_index=-100)
             
             if labels.dim() == 2:
-                batch_size, max_aspects = labels.shape
-                logits_expanded = logits.unsqueeze(1).expand(batch_size, max_aspects, -1)
+                batch_size = labels.size(0)
+                active_logits_list = []
+                active_labels_list = []
                 
-                active_loss = labels.view(-1) != -100
-                active_logits = logits_expanded.reshape(-1, self.num_labels)[active_loss]
-                active_labels = labels.view(-1)[active_loss]
+                for i in range(batch_size):
+                    sample_labels = labels[i]
+                    valid_mask = sample_labels != -100
+                    valid_sample_labels = sample_labels[valid_mask]
+                    
+                    if len(valid_sample_labels) > 0:
+                        sample_logits = logits[i].unsqueeze(0)
+                        num_valid = len(valid_sample_labels)
+                        expanded_logits = sample_logits.repeat(num_valid, 1)
+                        
+                        active_logits_list.append(expanded_logits)
+                        active_labels_list.append(valid_sample_labels)
                 
-                if active_logits.numel() > 0:
+                if active_logits_list:
+                    active_logits = torch.cat(active_logits_list, dim=0)
+                    active_labels = torch.cat(active_labels_list, dim=0)
                     loss = loss_fct(active_logits, active_labels)
                 else:
                     loss = torch.tensor(0.0, device=logits.device)

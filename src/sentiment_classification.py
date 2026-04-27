@@ -40,9 +40,10 @@ class SentimentClassifier:
         
         input_ids = encoding['input_ids'].to(self.device)
         attention_mask = encoding['attention_mask'].to(self.device)
+        token_type_ids = encoding['token_type_ids'].to(self.device)
         
         with torch.no_grad():
-            outputs = self.model(input_ids, attention_mask)
+            outputs = self.model(input_ids, attention_mask, token_type_ids=token_type_ids)
             logits = outputs['logits']
             predictions = torch.argmax(logits, dim=-1)
         
@@ -74,9 +75,10 @@ class SentimentClassifier:
         
         input_ids = encodings['input_ids'].to(self.device)
         attention_mask = encodings['attention_mask'].to(self.device)
+        token_type_ids = encodings['token_type_ids'].to(self.device)
         
         with torch.no_grad():
-            outputs = self.model(input_ids, attention_mask)
+            outputs = self.model(input_ids, attention_mask, token_type_ids=token_type_ids)
             logits = outputs['logits']
             predictions = torch.argmax(logits, dim=-1)
         
@@ -114,9 +116,10 @@ class SentimentClassifier:
         
         input_ids = encoding['input_ids'].to(self.device)
         attention_mask = encoding['attention_mask'].to(self.device)
+        token_type_ids = encoding['token_type_ids'].to(self.device)
         
         with torch.no_grad():
-            outputs = self.model(input_ids, attention_mask)
+            outputs = self.model(input_ids, attention_mask, token_type_ids=token_type_ids)
             logits = outputs['logits']
             probabilities = F.softmax(logits, dim=-1)
             predictions = torch.argmax(logits, dim=-1)
