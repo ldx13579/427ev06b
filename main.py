@@ -9,6 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src.data_processing import DataProcessor
 from src.train_eval import Trainer, PoolingComparison
 from src.sentiment_classification import AspectSentimentPipeline
+from src.sentiment_knowledge_base import SentimentKnowledgeBase, AdversarialSampleGenerator, DataAugmentor
+from src.adversarial_training import AdversarialTrainer, MaskingStrategyComparator
+from src.bert_crf_model import BertCrfSentimentClassifier, BertCrfForAspectExtraction
+from transformers import BertTokenizer, AutoConfig
 
 
 def load_config(config_path: str = 'config.yaml') -> Dict:
@@ -152,12 +156,218 @@ def run_batch_inference(config: Dict, texts: List[str],
     return results
 
 
+def run_adversarial_training(config: Dict, method: str = 'fgm',
+                              use_sample_data: bool = True) -> Dict:
+    print(f"\n开始对抗训练，方法: {method.upper()}")
+    
+    from src.bert_model import MultiAspectSentimentModel
+    
+    data_processor = DataProcessor(config)
+    
+    if use_sample_data:
+        print("使用示例数据...")
+        train_loader, val_loader, test_loader = data_processor.prepare_sample_data(num_samples=200)
+    else:
+        print("从文件加载数据...")
+        train_loader, val_loader, test_loader = data_processor.prepare_data(
+            train_path=config['data']['train_path'],
+            val_path=config['data']['val_path'],
+            test_path=config['data']['test_path']
+        )
+    
+    model = MultiAspectSentimentModel(config, pooling_strategy='mean')
+    kb = SentimentKnowledgeBase()
+    
+    adv_trainer = AdversarialTrainer(model, config, knowledge_base=kb)
+    
+    if method == 'fgm':
+        results = adv_trainer.train_with_fgm(
+            train_loader=train_loader,
+            val_loader=val_loader,
+            epochs=config['training']['epochs'],
+            epsilon=1.0
+        )
+    elif method == 'pgd':
+        results = adv_trainer.train_with_pgd(
+            train_loader=train_loader,
+            val_loader=val_loader,
+            epochs=config['training']['epochs'],
+            epsilon=1.0,
+            alpha=0.3,
+            steps=3
+        )
+    else:
+        raise ValueError(f"不支持的对抗训练方法: {method}")
+    
+    print(f"\n{method.upper()} 对抗训练完成!")
+    print(f"最佳验证准确率: {results['best_val_accuracy']:.4f}")
+    
+    print("\n训练历史:")
+    print(f"  清洁样本损失: {results['training_history']['clean_loss']}")
+    print(f"  对抗样本损失: {results['training_history']['adversarial_loss']}")
+    
+    return results
+
+
+def run_masking_comparison(config: Dict, use_sample_data: bool = True) -> Dict:
+    print("\n开始不同掩码策略的对比实验...")
+    print(f"对比策略: aspect_only, sentiment_only, both, random, none")
+    
+    from src.bert_model import MultiAspectSentimentModel
+    from transformers import BertTokenizer
+    
+    data_processor = DataProcessor(config)
+    
+    if use_sample_data:
+        print("使用示例数据...")
+        sample_texts = [
+            "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。",
+            "餐厅的环境很好，服务态度也很棒，不过菜品味道一般。",
+            "这个笔记本电脑的性能很强劲，散热也不错，价格有点贵。",
+            "酒店的房间很干净，床也很舒服，就是隔音效果不太好。",
+            "这款衣服的面料很柔软，穿着也很舒适，就是款式有点旧。",
+        ] * 20
+        
+        sample_aspects = [
+            ["屏幕", "拍照效果", "电池续航"],
+            ["环境", "服务态度", "菜品味道"],
+            ["性能", "散热", "价格"],
+            ["房间", "床", "隔音效果"],
+            ["面料", "穿着", "款式"],
+        ] * 20
+        
+        sample_sentiments = [
+            [2, 2, 0],
+            [2, 2, 1],
+            [2, 2, 0],
+            [2, 2, 0],
+            [2, 2, 0],
+        ] * 20
+    else:
+        print("从文件加载数据...")
+        df = data_processor.load_data(config['data']['train_path'])
+        sample_texts, sample_aspects, sample_sentiments = data_processor.process_dataframe(df)
+    
+    model = MultiAspectSentimentModel(config, pooling_strategy='mean')
+    tokenizer = BertTokenizer.from_pretrained(config['model']['name'])
+    kb = SentimentKnowledgeBase()
+    
+    comparator = MaskingStrategyComparator(model, config, tokenizer, knowledge_base=kb)
+    
+    results = comparator.evaluate_with_masking(sample_texts, sample_aspects, sample_sentiments)
+    
+    print("\n" + "="*60)
+    print("掩码策略对比结果:")
+    print("="*60)
+    
+    print(f"\n{'策略':<15}{'准确率':<12}{'F1分数':<12}{'样本数':<10}")
+    print("-"*50)
+    
+    for strategy, result in results.items():
+        print(f"{strategy:<15}"
+              f"{result.get('accuracy', 0):.4f}      "
+              f"{result.get('f1', 0):.4f}      "
+              f"{result.get('num_samples', 0)}")
+    
+    if results:
+        best_strategy = max(results.items(), key=lambda x: x[1].get('f1', 0))
+        print(f"\n最佳策略 (按F1分数): {best_strategy[0]}")
+        print(f"F1分数: {best_strategy[1].get('f1', 0):.4f}")
+    
+    print("\n" + "="*60)
+    print("开始鲁棒性评估...")
+    print("="*60)
+    
+    robustness_results = comparator.evaluate_robustness(
+        sample_texts[:50], sample_aspects[:50], sample_sentiments[:50]
+    )
+    
+    print(f"\n鲁棒性评估结果:")
+    summary = robustness_results.get('summary', {})
+    print(f"  原始准确率: {summary.get('original_accuracy', 0):.4f}")
+    print(f"  情感翻转准确率: {summary.get('flipped_accuracy', 0):.4f}")
+    print(f"  反事实准确率: {summary.get('counterfactual_accuracy', 0):.4f}")
+    print(f"  掩码准确率: {summary.get('masked_accuracy', 0):.4f}")
+    print(f"  综合鲁棒性分数: {summary.get('robustness_score', 0):.4f}")
+    
+    return {
+        'masking_results': results,
+        'robustness_results': robustness_results
+    }
+
+
+def run_adversarial_sample_demo(config: Dict) -> Dict:
+    print("\n" + "="*60)
+    print("对抗样本生成演示")
+    print("="*60)
+    
+    kb = SentimentKnowledgeBase()
+    generator = AdversarialSampleGenerator(kb)
+    
+    sample_texts = [
+        "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。",
+        "餐厅的环境很好，服务态度也很棒，不过菜品味道一般。",
+        "这个笔记本电脑的性能很强劲，散热也不错，价格有点贵。",
+    ]
+    
+    results = {}
+    
+    for i, text in enumerate(sample_texts, 1):
+        print(f"\n{'='*50}")
+        print(f"示例 {i}: {text}")
+        print(f"{'='*50}")
+        
+        print("\n1. 情感词翻转:")
+        flipped_text, flip_info = generator.flip_sentiment(text)
+        print(f"   原文本: {text}")
+        print(f"   翻转后: {flipped_text}")
+        if flip_info['flipped']:
+            print(f"   翻转的词: {flip_info.get('flipped_words', {})}")
+        
+        print("\n2. 掩码策略演示:")
+        strategies = ['aspect_only', 'sentiment_only', 'both', 'random']
+        for strategy in strategies:
+            masked_text, mask_info = generator.mask_text(text, strategy)
+            if mask_info['masked']:
+                print(f"   {strategy}: {masked_text}")
+                mask_details = mask_info.get('mask_details', [])
+                if mask_details:
+                    types = [m['type'] for m in mask_details]
+                    print(f"      掩码类型: {types}")
+        
+        print("\n3. 反事实生成 (将'屏幕'的情感从正面翻转为负面):")
+        cf_text, cf_info = generator.generate_counterfactual(text, '屏幕', 0)
+        if cf_info['generated']:
+            print(f"   原文本: {text}")
+            print(f"   反事实: {cf_text}")
+            modifications = cf_info.get('modifications', [])
+            for mod in modifications:
+                print(f"      修改: {mod['original']} -> {mod['replacement']}")
+        else:
+            print(f"   无法生成反事实: {cf_info.get('reason', '未知原因')}")
+        
+        results[text] = {
+            'flipped': {'text': flipped_text, 'info': flip_info},
+            'counterfactual': {'text': cf_text, 'info': cf_info}
+        }
+    
+    return results
+
+
 def main():
-    parser = argparse.ArgumentParser(description='基于BERT的方面级情感分析')
+    parser = argparse.ArgumentParser(description='基于BERT的方面级情感分析 (增强版)')
     parser.add_argument('--config', type=str, default='config.yaml', help='配置文件路径')
     parser.add_argument('--mode', type=str, default='train', 
-                       choices=['train', 'compare', 'infer', 'batch_infer'],
-                       help='运行模式: train(训练单模型), compare(对比池化策略), infer(单文本推理), batch_infer(批量推理)')
+                       choices=['train', 'compare', 'infer', 'batch_infer',
+                                'adv_train', 'mask_compare', 'adv_demo'],
+                       help='运行模式: \n'
+                            '  train: 训练单模型\n'
+                            '  compare: 对比池化策略\n'
+                            '  infer: 单文本推理\n'
+                            '  batch_infer: 批量推理\n'
+                            '  adv_train: 对抗训练 (FGM/PGD)\n'
+                            '  mask_compare: 掩码策略对比\n'
+                            '  adv_demo: 对抗样本生成演示')
     parser.add_argument('--pooling', type=str, default='mean',
                        choices=['mean', 'max', 'attention'],
                        help='池化策略: mean(均值池化), max(最大值池化), attention(注意力池化)')
@@ -165,6 +375,9 @@ def main():
     parser.add_argument('--use_sample', action='store_true', default=True,
                        help='是否使用示例数据')
     parser.add_argument('--model_path', type=str, default=None, help='预训练模型路径')
+    parser.add_argument('--adv_method', type=str, default='fgm',
+                       choices=['fgm', 'pgd'],
+                       help='对抗训练方法: fgm(快速梯度法), pgd(投影梯度下降)')
     
     args = parser.parse_args()
     
@@ -199,6 +412,15 @@ def main():
         ]
         
         run_batch_inference(config, sample_texts, pooling_strategy=args.pooling)
+    
+    elif args.mode == 'adv_train':
+        run_adversarial_training(config, method=args.adv_method, use_sample_data=args.use_sample)
+    
+    elif args.mode == 'mask_compare':
+        run_masking_comparison(config, use_sample_data=args.use_sample)
+    
+    elif args.mode == 'adv_demo':
+        run_adversarial_sample_demo(config)
 
 
 if __name__ == '__main__':
