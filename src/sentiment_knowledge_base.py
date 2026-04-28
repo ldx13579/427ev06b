@@ -110,8 +110,22 @@ class SentimentKnowledgeBase:
         for main_aspect, synonyms in self.aspect_synonyms.items():
             all_terms = [main_aspect] + synonyms
             for term in all_terms:
-                for match in re.finditer(re.escape(term), text):
-                    found_aspects.append((main_aspect, match.start(), match.end()))
+                pattern = r'(?<![\u4e00-\u9fff])(?:' + re.escape(term) + r')(?![\u4e00-\u9fff])'
+                for match in re.finditer(pattern, text):
+                    actual_start = match.start()
+                    actual_end = match.start() + len(term)
+                    
+                    if actual_start > 0:
+                        char_before = text[actual_start - 1]
+                        if re.match(r'[\u4e00-\u9fff]', char_before):
+                            continue
+                    
+                    if actual_end < len(text):
+                        char_after = text[actual_end]
+                        if re.match(r'[\u4e00-\u9fff]', char_after):
+                            continue
+                    
+                    found_aspects.append((main_aspect, actual_start, actual_end))
         
         found_aspects.sort(key=lambda x: x[1])
         
@@ -130,8 +144,22 @@ class SentimentKnowledgeBase:
         for sentiment, categories in self.sentiment_words.items():
             for category, words in categories.items():
                 for word in words:
-                    for match in re.finditer(re.escape(word), text):
-                        found_words.append((word, sentiment, match.start(), match.end()))
+                    pattern = r'(?<![\u4e00-\u9fff])(?:' + re.escape(word) + r')(?![\u4e00-\u9fff])'
+                    for match in re.finditer(pattern, text):
+                        actual_start = match.start()
+                        actual_end = match.start() + len(word)
+                        
+                        if actual_start > 0:
+                            char_before = text[actual_start - 1]
+                            if re.match(r'[\u4e00-\u9fff]', char_before):
+                                continue
+                        
+                        if actual_end < len(text):
+                            char_after = text[actual_end]
+                            if re.match(r'[\u4e00-\u9fff]', char_after):
+                                continue
+                        
+                        found_words.append((word, sentiment, actual_start, actual_end))
         
         found_words.sort(key=lambda x: x[2])
         return found_words
@@ -485,7 +513,7 @@ class DataAugmentor:
                 texts[idx], aspects_list[idx], sentiments_list[idx]
             )
             
-            for sample in augmented_samples[:2]:
+            for sample in augmented_samples:
                 new_texts.append(sample['text'])
                 new_aspects.append(sample['aspects'])
                 new_sentiments.append(sample['sentiments'])

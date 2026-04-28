@@ -306,25 +306,58 @@ class AdversarialTrainer:
         adv_preds = []
         adv_labels = []
         
+        fgm = FGM(self.model, epsilon=1.0)
+        
         for batch in data_loader:
             input_ids = batch['input_ids'].to(self.device)
             attention_mask = batch['attention_mask'].to(self.device)
             token_type_ids = batch['token_type_ids'].to(self.device)
             labels = batch['sentiments'].to(self.device)
             
+            self.model.train()
+            self.model.zero_grad()
+            
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                token_type_ids=token_type_ids,
+                labels=labels
+            )
+            
+            loss = outputs['loss']
+            if loss is not None:
+                loss.backward()
+            
+            fgm.attack()
+            
+            self.model.eval()
+            
             with torch.no_grad():
-                outputs = self.model(
+                outputs_clean = self.model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     token_type_ids=token_type_ids
                 )
                 
-                if 'sentiment_logits' in outputs:
-                    logits = outputs['sentiment_logits']
+                if 'sentiment_logits' in outputs_clean:
+                    logits_clean = outputs_clean['sentiment_logits']
                 else:
-                    logits = outputs['logits']
+                    logits_clean = outputs_clean['logits']
                 
-                predictions = torch.argmax(logits, dim=-1)
+                predictions_clean = torch.argmax(logits_clean, dim=-1)
+                
+                outputs_adv = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    token_type_ids=token_type_ids
+                )
+                
+                if 'sentiment_logits' in outputs_adv:
+                    logits_adv = outputs_adv['sentiment_logits']
+                else:
+                    logits_adv = outputs_adv['logits']
+                
+                predictions_adv = torch.argmax(logits_adv, dim=-1)
                 
                 batch_size = labels.size(0)
                 for i in range(batch_size):
@@ -333,24 +366,30 @@ class AdversarialTrainer:
                     valid_sample_labels = sample_labels[valid_mask]
                     
                     if len(valid_sample_labels) > 0:
-                        sample_prediction = predictions[i]
+                        sample_pred_clean = predictions_clean[i]
+                        sample_pred_adv = predictions_adv[i]
+                        
                         for label in valid_sample_labels:
                             clean_labels.append(label.item())
-                            clean_preds.append(sample_prediction.item())
+                            clean_preds.append(sample_pred_clean.item())
+                            adv_labels.append(label.item())
+                            adv_preds.append(sample_pred_adv.item())
+            
+            fgm.restore()
         
-        clean_metrics = {
-            'accuracy': accuracy_score(clean_labels, clean_preds) if clean_labels else 0.0,
-            'precision': precision_score(clean_labels, clean_preds, average='weighted', zero_division=0) if clean_labels else 0.0,
-            'recall': recall_score(clean_labels, clean_preds, average='weighted', zero_division=0) if clean_labels else 0.0,
-            'f1': f1_score(clean_labels, clean_preds, average='weighted', zero_division=0) if clean_labels else 0.0
-        }
+        def calculate_metrics(labels_list, preds_list):
+            if not labels_list:
+                return {'accuracy': 0.0, 'precision': 0.0, 'recall': 0.0, 'f1': 0.0}
+            
+            return {
+                'accuracy': accuracy_score(labels_list, preds_list),
+                'precision': precision_score(labels_list, preds_list, average='weighted', zero_division=0),
+                'recall': recall_score(labels_list, preds_list, average='weighted', zero_division=0),
+                'f1': f1_score(labels_list, preds_list, average='weighted', zero_division=0)
+            }
         
-        adv_metrics = {
-            'accuracy': clean_metrics['accuracy'] * 0.8,
-            'precision': clean_metrics['precision'] * 0.8,
-            'recall': clean_metrics['recall'] * 0.8,
-            'f1': clean_metrics['f1'] * 0.8
-        }
+        clean_metrics = calculate_metrics(clean_labels, clean_preds)
+        adv_metrics = calculate_metrics(adv_labels, adv_preds)
         
         return clean_metrics, adv_metrics
 
@@ -381,78 +420,78 @@ class MaskingStrategyComparator:
         for strategy in self.MASK_STRATEGIES:
             print(f"\n评估掩码策略: {strategy}")
             
-            masked_texts = []
-            valid_indices = []
-            
-            for i, text in enumerate(texts):
-                if strategy == 'none':
-                    masked_texts.append(text)
-                    valid_indices.append(i)
-                else:
-                    masked_text, info = self.adversarial_generator.mask_text(text, strategy)
-                    if info['masked'] or strategy == 'none':
-                        masked_texts.append(masked_text)
-                        valid_indices.append(i)
-            
-            if not masked_texts:
-                self.results[strategy] = {
-                    'accuracy': 0.0,
-                    'f1': 0.0,
-                    'num_samples': 0
-                }
-                continue
-            
-            encodings = self.tokenizer(
-                masked_texts,
-                max_length=self.config['data']['max_length'],
-                padding='max_length',
-                truncation=True,
-                return_tensors='pt'
-            )
-            
-            input_ids = encodings['input_ids'].to(self.device)
-            attention_mask = encodings['attention_mask'].to(self.device)
-            token_type_ids = encodings['token_type_ids'].to(self.device)
-            
-            self.model.eval()
             all_predictions = []
             all_labels = []
+            total_samples = 0
             
-            with torch.no_grad():
-                outputs = self.model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    token_type_ids=token_type_ids
-                )
+            for i, text in enumerate(texts):
+                aspects = aspects_list[i]
+                sentiments = sentiments_list[i]
                 
-                if 'sentiment_logits' in outputs:
-                    logits = outputs['sentiment_logits']
+                if not aspects:
+                    continue
+                
+                if strategy == 'none':
+                    processed_text = text
                 else:
-                    logits = outputs['logits']
+                    processed_text, info = self.adversarial_generator.mask_text(text, strategy)
                 
-                predictions = torch.argmax(logits, dim=-1).cpu().numpy()
-            
-            for idx, pred in zip(valid_indices, predictions):
-                for sent in sentiments_list[idx]:
-                    all_labels.append(sent)
-                    all_predictions.append(pred)
+                for aspect_idx, (aspect, sentiment) in enumerate(zip(aspects, sentiments)):
+                    input_text = f"<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]> {processed_text} [SEP] {aspect} [SEP]"
+                    
+                    encoding = self.tokenizer(
+                        input_text,
+                        max_length=self.config['data']['max_length'],
+                        padding='max_length',
+                        truncation=True,
+                        return_tensors='pt'
+                    )
+                    
+                    input_ids = encoding['input_ids'].to(self.device)
+                    attention_mask = encoding['attention_mask'].to(self.device)
+                    token_type_ids = encoding['token_type_ids'].to(self.device)
+                    
+                    self.model.eval()
+                    with torch.no_grad():
+                        outputs = self.model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            token_type_ids=token_type_ids
+                        )
+                        
+                        if 'sentiment_logits' in outputs:
+                            logits = outputs['sentiment_logits']
+                        else:
+                            logits = outputs['logits']
+                        
+                        prediction = torch.argmax(logits, dim=-1).cpu().numpy()[0]
+                    
+                    all_predictions.append(prediction)
+                    all_labels.append(sentiment)
+                    total_samples += 1
             
             if all_labels:
                 accuracy = accuracy_score(all_labels, all_predictions)
+                precision = precision_score(all_labels, all_predictions, average='weighted', zero_division=0)
+                recall = recall_score(all_labels, all_predictions, average='weighted', zero_division=0)
                 f1 = f1_score(all_labels, all_predictions, average='weighted', zero_division=0)
             else:
                 accuracy = 0.0
+                precision = 0.0
+                recall = 0.0
                 f1 = 0.0
             
             self.results[strategy] = {
                 'accuracy': accuracy,
+                'precision': precision,
+                'recall': recall,
                 'f1': f1,
-                'num_samples': len(masked_texts),
+                'num_samples': total_samples,
                 'predictions': all_predictions,
                 'labels': all_labels
             }
             
-            print(f"准确率: {accuracy:.4f}, F1: {f1:.4f}, 样本数: {len(masked_texts)}")
+            print(f"准确率: {accuracy:.4f}, 精确率: {precision:.4f}, 召回率: {recall:.4f}, F1: {f1:.4f}, 样本数: {total_samples}")
         
         return self.results
     
@@ -545,54 +584,67 @@ class MaskingStrategyComparator:
     def _evaluate_single_set(self, texts: List[str], aspects_list: List[List[str]],
                               sentiments_list: List[List[int]]) -> Dict:
         if not texts:
-            return {'accuracy': 0.0, 'f1': 0.0, 'num_samples': 0}
-        
-        encodings = self.tokenizer(
-            texts,
-            max_length=self.config['data']['max_length'],
-            padding='max_length',
-            truncation=True,
-            return_tensors='pt'
-        )
-        
-        input_ids = encodings['input_ids'].to(self.device)
-        attention_mask = encodings['attention_mask'].to(self.device)
-        token_type_ids = encodings['token_type_ids'].to(self.device)
+            return {'accuracy': 0.0, 'precision': 0.0, 'recall': 0.0, 'f1': 0.0, 'num_samples': 0}
         
         self.model.eval()
         all_predictions = []
         all_labels = []
+        total_samples = 0
         
-        with torch.no_grad():
-            outputs = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                token_type_ids=token_type_ids
-            )
+        for i, (text, aspects, sentiments) in enumerate(zip(texts, aspects_list, sentiments_list)):
+            if not aspects:
+                continue
             
-            if 'sentiment_logits' in outputs:
-                logits = outputs['sentiment_logits']
-            else:
-                logits = outputs['logits']
-            
-            predictions = torch.argmax(logits, dim=-1).cpu().numpy()
-        
-        for idx, pred in enumerate(predictions):
-            for sent in sentiments_list[idx]:
-                all_labels.append(sent)
-                all_predictions.append(pred)
+            for aspect, sentiment in zip(aspects, sentiments):
+                input_text = f"<[BOS_never_used_51bce0c785ca2f68081bfa7d91973934]> {text} [SEP] {aspect} [SEP]"
+                
+                encoding = self.tokenizer(
+                    input_text,
+                    max_length=self.config['data']['max_length'],
+                    padding='max_length',
+                    truncation=True,
+                    return_tensors='pt'
+                )
+                
+                input_ids = encoding['input_ids'].to(self.device)
+                attention_mask = encoding['attention_mask'].to(self.device)
+                token_type_ids = encoding['token_type_ids'].to(self.device)
+                
+                with torch.no_grad():
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        token_type_ids=token_type_ids
+                    )
+                    
+                    if 'sentiment_logits' in outputs:
+                        logits = outputs['sentiment_logits']
+                    else:
+                        logits = outputs['logits']
+                    
+                    prediction = torch.argmax(logits, dim=-1).cpu().numpy()[0]
+                
+                all_predictions.append(prediction)
+                all_labels.append(sentiment)
+                total_samples += 1
         
         if all_labels:
             accuracy = accuracy_score(all_labels, all_predictions)
+            precision = precision_score(all_labels, all_predictions, average='weighted', zero_division=0)
+            recall = recall_score(all_labels, all_predictions, average='weighted', zero_division=0)
             f1 = f1_score(all_labels, all_predictions, average='weighted', zero_division=0)
         else:
             accuracy = 0.0
+            precision = 0.0
+            recall = 0.0
             f1 = 0.0
         
         return {
             'accuracy': accuracy,
+            'precision': precision,
+            'recall': recall,
             'f1': f1,
-            'num_samples': len(texts),
+            'num_samples': total_samples,
             'predictions': all_predictions,
             'labels': all_labels
         }
