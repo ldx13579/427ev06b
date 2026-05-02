@@ -10,6 +10,8 @@ from transformers import (
 from torch.utils.data import DataLoader, Dataset
 import re
 import time
+import random
+import math
 from tqdm import tqdm
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
@@ -17,15 +19,141 @@ from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_sc
 from .knowledge_graph import KnowledgeGraph
 
 
+class SynonymAugmenter:
+    DEFAULT_SYNONYMS = {
+        '屏幕': ['显示屏', '屏幕显示', '显示效果', '画面'],
+        '拍照': ['相机', '摄像头', '摄影', '拍摄', '相片'],
+        '电池': ['续航', '电量', '充电', '待机', '耗电'],
+        '性能': ['处理器', '运行速度', '流畅度', '性能表现'],
+        '价格': ['价钱', '价位', '售价', '性价比'],
+        '外观': ['颜值', '设计', '样子', '外形'],
+        '手感': ['握持', '重量', '触感', '握感'],
+        '服务': ['服务态度', '客服', '服务质量'],
+        '环境': ['氛围', '装修', '卫生', '店内环境'],
+        '菜品': ['味道', '口味', '菜', '食物'],
+        '房间': ['客房', '住宿', '卫生情况'],
+        '清晰': ['清楚', '细腻', '高清', '明亮'],
+        '模糊': ['不清楚', '浑浊', '昏暗'],
+        '流畅': ['顺畅', '快速', '不卡'],
+        '卡顿': ['慢', '停滞', '不顺畅'],
+        '好': ['不错', '优秀', '棒', '完美'],
+        '差': ['糟糕', '不好', '劣质'],
+        '舒服': ['舒适', '安逸'],
+        '干净': ['整洁', '清洁'],
+        '安静': ['宁静', '寂静'],
+        '热情': ['周到', '友好'],
+        '便宜': ['实惠', '划算'],
+        '贵': ['昂贵', '不便宜'],
+        '好吃': ['美味', '可口'],
+        '难吃': ['不好吃', '难以下咽'],
+    }
+    
+    def __init__(self, knowledge_graph: Optional[KnowledgeGraph] = None):
+        self.knowledge_graph = knowledge_graph
+        self.synonyms = self.DEFAULT_SYNONYMS.copy()
+        
+        if self.knowledge_graph:
+            for aspect, relations in self.knowledge_graph.aspect_affect_relations.items():
+                synonyms = []
+                if 'related_aspects' in relations:
+                    synonyms.extend(relations['related_aspects'])
+                if 'positive_affect' in relations:
+                    synonyms.extend(relations['positive_affect'])
+                if 'negative_affect' in relations:
+                    synonyms.extend(relations['negative_affect'])
+                if synonyms:
+                    if aspect not in self.synonyms:
+                        self.synonyms[aspect] = []
+                    for syn in synonyms:
+                        if syn not in self.synonyms[aspect] and syn != aspect:
+                            self.synonyms[aspect].append(syn)
+    
+    def get_synonyms(self, word: str) -> List[str]:
+        synonyms = self.synonyms.get(word, [])
+        if not synonyms and self.knowledge_graph:
+            synonyms = self.knowledge_graph.get_aspect_synonyms(word)
+        return [s for s in synonyms if s != word]
+    
+    def replace_synonyms(self, text: str, replace_prob: float = 0.2) -> str:
+        if replace_prob <= 0:
+            return text
+        
+        words = list(self.synonyms.keys())
+        words.sort(key=len, reverse=True)
+        
+        for word in words:
+            if random.random() < replace_prob:
+                synonyms = self.get_synonyms(word)
+                if synonyms:
+                    replacement = random.choice(synonyms)
+                    pattern = r'(?<![\u4e00-\u9fff])(?:' + re.escape(word) + r')(?![\u4e00-\u9fff])'
+                    text = re.sub(pattern, replacement, text)
+        
+        return text
+    
+    def augment_text(self, text: str, replace_prob: float = 0.2, 
+                     augment_times: int = 1) -> List[str]:
+        augmented_texts = [text]
+        
+        for _ in range(augment_times):
+            augmented = self.replace_synonyms(text, replace_prob)
+            if augmented != text and augmented not in augmented_texts:
+                augmented_texts.append(augmented)
+        
+        return augmented_texts
+
+
 class AspectSentimentDataset(Dataset):
     def __init__(self, texts: List[str], aspect_sentiments: List[Dict], 
                  tokenizer: T5Tokenizer, max_length: int = 128,
-                 max_target_length: int = 64):
-        self.texts = texts
-        self.aspect_sentiments = aspect_sentiments
+                 max_target_length: int = 64,
+                 knowledge_graph: Optional[KnowledgeGraph] = None,
+                 enable_augmentation: bool = False,
+                 synonym_replace_prob: float = 0.2,
+                 augment_times: int = 2):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.max_target_length = max_target_length
+        self.enable_augmentation = enable_augmentation
+        self.synonym_replace_prob = synonym_replace_prob
+        
+        self.augmenter = SynonymAugmenter(knowledge_graph)
+        
+        self.original_texts = texts
+        self.original_aspect_sentiments = aspect_sentiments
+        
+        if enable_augmentation:
+            self.texts, self.aspect_sentiments = self._augment_dataset(
+                texts, aspect_sentiments, augment_times
+            )
+        else:
+            self.texts = texts
+            self.aspect_sentiments = aspect_sentiments
+    
+    def _augment_dataset(self, texts: List[str], aspect_sentiments: List[Dict],
+                         augment_times: int) -> Tuple[List[str], List[Dict]]:
+        augmented_texts = []
+        augmented_aspect_sentiments = []
+        
+        for text, aspect_sentiment in zip(texts, aspect_sentiments):
+            augmented_texts.append(text)
+            augmented_aspect_sentiments.append(aspect_sentiment)
+            
+            if random.random() < 0.5:
+                augmented_variations = self.augmenter.augment_text(
+                    text, self.synonym_replace_prob, augment_times
+                )
+                
+                for aug_text in augmented_variations[1:]:
+                    if aug_text != text:
+                        augmented_texts.append(aug_text)
+                        augmented_aspect_sentiments.append(aspect_sentiment)
+        
+        combined = list(zip(augmented_texts, augmented_aspect_sentiments))
+        random.shuffle(combined)
+        augmented_texts, augmented_aspect_sentiments = zip(*combined)
+        
+        return list(augmented_texts), list(augmented_aspect_sentiments)
     
     def __len__(self):
         return len(self.texts)
@@ -133,23 +261,40 @@ class T5GenerativeModel(nn.Module):
     SENTIMENT_MAP = {'负面': 0, '中性': 1, '正面': 2}
     SENTIMENT_LABELS = {0: '负面', 1: '中性', 2: '正面'}
     
-    def __init__(self, model_name: str = 't5-small', 
+    def __init__(self, model_name_or_path: str = 't5-small', 
+                 model_config: Optional[Dict] = None,
                  knowledge_graph: Optional[KnowledgeGraph] = None,
                  device: Optional[str] = None):
         super().__init__()
         
-        self.model_name = model_name
+        self.model_name_or_path = model_name_or_path
+        self.model_config = model_config if model_config else {}
         self.device = torch.device(device if device else ('cuda' if torch.cuda.is_available() else 'cpu'))
         
-        self.config = T5Config.from_pretrained(model_name)
-        self.tokenizer = T5Tokenizer.from_pretrained(model_name)
-        self.model = T5ForConditionalGeneration.from_pretrained(model_name)
+        self._load_model_and_tokenizer()
         
         self.knowledge_graph = knowledge_graph if knowledge_graph else KnowledgeGraph()
         
         self.to(self.device)
         
         self._initialize_knowledge_encoder()
+    
+    def _load_model_and_tokenizer(self):
+        model_path = self.model_config.get('model_path')
+        model_name = self.model_config.get('model_name', 't5-small')
+        
+        if model_path and model_path != 'null':
+            actual_path = model_path
+        else:
+            actual_path = self.model_name_or_path if self.model_name_or_path else model_name
+        
+        print(f"加载T5模型: {actual_path}")
+        
+        self.config = T5Config.from_pretrained(actual_path)
+        self.tokenizer = T5Tokenizer.from_pretrained(actual_path)
+        self.model = T5ForConditionalGeneration.from_pretrained(actual_path)
+        
+        self.model_path_used = actual_path
     
     def _initialize_knowledge_encoder(self):
         hidden_size = self.config.d_model
@@ -357,72 +502,178 @@ class T5GenerativeModel(nn.Module):
     
     def zero_shot_analyze(self, text: str, 
                            candidate_aspects: List[str] = None,
-                           max_length: int = 128) -> Dict[str, Any]:
+                           max_length: int = 128,
+                           max_candidates: int = 10,
+                           use_pseudo_log_likelihood: bool = True,
+                           score_threshold: float = 0.3) -> Dict[str, Any]:
         self.eval()
         
         if candidate_aspects is None:
             candidate_aspects = [
                 '屏幕', '拍照', '电池', '性能', '价格', '外观', '手感',
-                '服务', '环境', '菜品', '房间', '面料', '款式', ''
+                '服务', '环境', '菜品', '房间', '面料', '款式',
+                '显示', '相机', '续航', '处理器', '质量', '味道'
             ]
+        
+        relevant_candidates = self._filter_relevant_candidates(text, candidate_aspects, max_candidates)
         
         results = {
             'text': text,
             'aspects': [],
             'sentiments': [],
             'sentiment_labels': [],
-            'candidate_scores': {}
+            'candidate_scores': {},
+            'all_candidates_scores': {}
         }
         
         sentiment_candidates = ['正面', '中性', '负面']
         
-        for aspect in candidate_aspects:
-            if not aspect:
-                continue
-            
-            max_score = -float('inf')
-            best_sentiment = '中性'
-            best_sentiment_id = 1
-            
-            for sentiment in sentiment_candidates:
-                input_text = f"判断: {text} 关于{aspect}的情感是{sentiment}"
-                
-                encoding = self.tokenizer(
-                    input_text,
-                    max_length=max_length,
-                    padding='max_length',
-                    truncation=True,
-                    return_tensors='pt'
+        for aspect in relevant_candidates:
+            if use_pseudo_log_likelihood:
+                scores = self._compute_pseudo_log_likelihood(
+                    text, aspect, sentiment_candidates, max_length
                 )
-                
-                input_ids = encoding['input_ids'].to(self.device)
-                attention_mask = encoding['attention_mask'].to(self.device)
-                
-                with torch.no_grad():
-                    outputs = self.model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels=input_ids
-                    )
-                    score = -outputs.loss.item() if outputs.loss is not None else 0
-                
-                if score > max_score:
-                    max_score = score
-                    best_sentiment = sentiment
-                    best_sentiment_id = self.SENTIMENT_MAP[sentiment]
+            else:
+                scores = self._compute_simple_scores(
+                    text, aspect, sentiment_candidates, max_length
+                )
             
-            results['candidate_scores'][aspect] = {
-                'score': max_score,
-                'sentiment': best_sentiment,
-                'sentiment_id': best_sentiment_id
+            total_score = sum(scores.values())
+            normalized_scores = {s: sc / (total_score + 1e-10) for s, sc in scores.items()}
+            
+            best_sentiment = max(normalized_scores.keys(), key=lambda s: normalized_scores[s])
+            best_score = normalized_scores[best_sentiment]
+            best_sentiment_id = self.SENTIMENT_MAP[best_sentiment]
+            
+            results['all_candidates_scores'][aspect] = {
+                'raw_scores': scores,
+                'normalized_scores': normalized_scores,
+                'best_sentiment': best_sentiment,
+                'best_score': best_score
             }
             
-            if max_score > -0.5:
+            if best_score > score_threshold:
+                results['candidate_scores'][aspect] = {
+                    'score': best_score,
+                    'sentiment': best_sentiment,
+                    'sentiment_id': best_sentiment_id
+                }
                 results['aspects'].append(aspect)
                 results['sentiments'].append(best_sentiment_id)
                 results['sentiment_labels'].append(best_sentiment)
         
         return results
+    
+    def _filter_relevant_candidates(self, text: str, candidates: List[str], 
+                                      max_candidates: int) -> List[str]:
+        if len(candidates) <= max_candidates:
+            return candidates
+        
+        scores = []
+        for candidate in candidates:
+            if candidate in text:
+                scores.append((candidate, 1.0))
+            else:
+                score = self._compute_semantic_overlap(text, candidate)
+                scores.append((candidate, score))
+        
+        scores.sort(key=lambda x: x[1], reverse=True)
+        
+        return [c for c, s in scores[:max_candidates] if s > 0.0]
+    
+    def _compute_semantic_overlap(self, text: str, candidate: str) -> float:
+        text_chars = set(text)
+        candidate_chars = set(candidate)
+        
+        if not candidate_chars:
+            return 0.0
+        
+        intersection = len(text_chars & candidate_chars)
+        union = len(text_chars | candidate_chars)
+        
+        return intersection / union if union > 0 else 0.0
+    
+    def _compute_pseudo_log_likelihood(self, text: str, aspect: str, 
+                                         sentiment_candidates: List[str],
+                                         max_length: int) -> Dict[str, float]:
+        scores = {}
+        
+        for sentiment in sentiment_candidates:
+            input_text = f"判断: {text} 关于{aspect}的情感是{sentiment}"
+            
+            encoding = self.tokenizer(
+                input_text,
+                max_length=max_length,
+                truncation=True,
+                return_tensors='pt'
+            )
+            
+            input_ids = encoding['input_ids'].to(self.device)
+            attention_mask = encoding['attention_mask'].to(self.device)
+            
+            with torch.no_grad():
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=input_ids
+                )
+                
+                logits = outputs.logits
+                labels_shifted = input_ids[:, 1:].contiguous()
+                logits_shifted = logits[:, :-1, :].contiguous()
+                
+                log_probs = torch.log_softmax(logits_shifted, dim=-1)
+                
+                gathered_log_probs = log_probs.gather(
+                    2, labels_shifted.unsqueeze(-1)
+                ).squeeze(-1)
+                
+                mask = (labels_shifted != self.tokenizer.pad_token_id)
+                masked_log_probs = gathered_log_probs * mask
+                
+                sum_log_probs = masked_log_probs.sum(dim=1)
+                num_tokens = mask.sum(dim=1)
+                
+                avg_log_prob = sum_log_probs / (num_tokens + 1e-10)
+                
+                perplexity = torch.exp(-avg_log_prob)
+                
+                score = 1.0 / (perplexity.item() + 1e-10)
+            
+            scores[sentiment] = score
+        
+        return scores
+    
+    def _compute_simple_scores(self, text: str, aspect: str,
+                                 sentiment_candidates: List[str],
+                                 max_length: int) -> Dict[str, float]:
+        scores = {}
+        
+        for sentiment in sentiment_candidates:
+            input_text = f"判断: {text} 关于{aspect}的情感是{sentiment}"
+            
+            encoding = self.tokenizer(
+                input_text,
+                max_length=max_length,
+                padding='max_length',
+                truncation=True,
+                return_tensors='pt'
+            )
+            
+            input_ids = encoding['input_ids'].to(self.device)
+            attention_mask = encoding['attention_mask'].to(self.device)
+            
+            with torch.no_grad():
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=input_ids
+                )
+                score = -outputs.loss.item() if outputs.loss is not None else 0
+            
+            scores[sentiment] = score
+        
+        return scores
 
 
 class T5Trainer:

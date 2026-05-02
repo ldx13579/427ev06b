@@ -430,20 +430,44 @@ def run_t5_training(config: Dict, use_sample_data: bool = True) -> Dict:
     print("开始T5生成式模型训练")
     print("="*60)
     
+    t5_config = config.get('t5', {})
+    
     knowledge_graph = KnowledgeGraph()
     
     print("\n初始化T5模型...")
+    
+    model_path = t5_config.get('model_path')
+    model_name = t5_config.get('model_name', 't5-small')
+    
+    if model_path and model_path != 'null':
+        model_name_or_path = model_path
+    else:
+        model_name_or_path = model_name
+    
     t5_model = T5GenerativeModel(
-        model_name='t5-small',
+        model_name_or_path=model_name_or_path,
+        model_config=t5_config,
         knowledge_graph=knowledge_graph
     )
     
+    print(f"  使用模型路径: {t5_model.model_path_used}")
+    
     print("\n模型架构:")
     print(f"  生成式框架: 将属性抽取和情感分类统一为文本生成任务")
-    print(f"  输入格式: '分析情感: {text}'")
+    print(f"  输入格式: '分析情感: {{text}}'")
     print(f"  输出格式: '属性1:情感1 | 属性2:情感2 | ...'")
     print(f"  知识注入: 将WordNet-Affect和SenticNet知识注入编码器")
     print(f"  零样本支持: 可识别训练中未见的属性词")
+    
+    augment_config = t5_config.get('data_augmentation', {})
+    enable_augmentation = augment_config.get('enable', True)
+    synonym_replace_prob = augment_config.get('synonym_replace_prob', 0.2)
+    augment_times = augment_config.get('augment_times', 2)
+    
+    if enable_augmentation:
+        print(f"\n数据增强已启用:")
+        print(f"  同义词替换概率: {synonym_replace_prob}")
+        print(f"  每个样本增强次数: {augment_times}")
     
     print("\n准备数据集...")
     sample_texts = [
@@ -462,13 +486,24 @@ def run_t5_training(config: Dict, use_sample_data: bool = True) -> Dict:
         {'aspects': ['面料', '穿着', '款式'], 'sentiments': [2, 2, 0]},
     ] * 40
     
+    max_length = t5_config.get('max_length', 128)
+    max_target_length = t5_config.get('max_target_length', 64)
+    
     dataset = AspectSentimentDataset(
         texts=sample_texts,
         aspect_sentiments=sample_aspect_sentiments,
         tokenizer=t5_model.tokenizer,
-        max_length=128,
-        max_target_length=64
+        max_length=max_length,
+        max_target_length=max_target_length,
+        knowledge_graph=knowledge_graph,
+        enable_augmentation=enable_augmentation,
+        synonym_replace_prob=synonym_replace_prob,
+        augment_times=augment_times
     )
+    
+    print(f"  数据集大小: {len(dataset)} 样本")
+    if enable_augmentation:
+        print(f"  原始数据量: {len(sample_texts)}, 增强后: {len(dataset)}")
     
     train_size = int(0.8 * len(dataset))
     val_size = len(dataset) - train_size
@@ -476,8 +511,9 @@ def run_t5_training(config: Dict, use_sample_data: bool = True) -> Dict:
     from torch.utils.data import random_split
     train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
     
-    train_loader = DataLoader(train_dataset, batch_size=8, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=8, shuffle=False)
+    batch_size = t5_config.get('batch_size', 8)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
     
     trainer = T5Trainer(t5_model, config)
     
@@ -485,11 +521,14 @@ def run_t5_training(config: Dict, use_sample_data: bool = True) -> Dict:
     os.makedirs(save_dir, exist_ok=True)
     
     print("\n开始训练...")
+    epochs = t5_config.get('epochs', 5)
+    learning_rate = t5_config.get('learning_rate', 3e-5)
+    
     results = trainer.train(
         train_loader=train_loader,
         val_loader=val_loader,
-        epochs=config['training']['epochs'],
-        learning_rate=3e-5,
+        epochs=epochs,
+        learning_rate=learning_rate,
         save_dir=save_dir
     )
     
@@ -514,11 +553,25 @@ def run_t5_inference(config: Dict, text: Optional[str] = None) -> Dict:
     print("T5生成式模型推理演示")
     print("="*60)
     
+    t5_config = config.get('t5', {})
+    
     knowledge_graph = KnowledgeGraph()
+    
+    model_path = t5_config.get('model_path')
+    model_name = t5_config.get('model_name', 't5-small')
+    
+    if model_path and model_path != 'null':
+        model_name_or_path = model_path
+    else:
+        model_name_or_path = model_name
+    
     t5_model = T5GenerativeModel(
-        model_name='t5-small',
+        model_name_or_path=model_name_or_path,
+        model_config=t5_config,
         knowledge_graph=knowledge_graph
     )
+    
+    print(f"  使用模型路径: {t5_model.model_path_used}")
     
     if text is None:
         text = "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。"
@@ -540,12 +593,23 @@ def run_t5_inference(config: Dict, text: Optional[str] = None) -> Dict:
     print("零样本学习演示")
     print("="*60)
     
+    zero_shot_config = t5_config.get('zero_shot', {})
+    max_candidates = zero_shot_config.get('max_candidates', 10)
+    use_pseudo_log_likelihood = zero_shot_config.get('use_pseudo_log_likelihood', True)
+    
+    print(f"\n零样本配置:")
+    print(f"  最大候选项数量: {max_candidates}")
+    print(f"  使用伪对数似然: {use_pseudo_log_likelihood}")
+    
     unseen_text = "这款新手机的触控很灵敏，音质也很好，就是GPS定位不太准。"
     print(f"\n输入文本 (包含未见属性): {unseen_text}")
     
     zero_shot_result = t5_model.zero_shot_analyze(
         unseen_text,
-        candidate_aspects=['触控', '音质', 'GPS定位', '屏幕', '电池']
+        candidate_aspects=['触控', '音质', 'GPS定位', '屏幕', '电池', '拍照', '性能'],
+        max_candidates=max_candidates,
+        use_pseudo_log_likelihood=use_pseudo_log_likelihood,
+        score_threshold=0.3
     )
     
     print(f"\n零样本分析结果:")
@@ -570,6 +634,7 @@ def run_model_comparison(config: Dict, use_sample_data: bool = True) -> Dict:
     from src.bert_model import MultiAspectSentimentModel
     from transformers import BertTokenizer
     
+    t5_config = config.get('t5', {})
     knowledge_graph = KnowledgeGraph()
     
     print("\n准备测试数据...")
@@ -600,14 +665,30 @@ def run_model_comparison(config: Dict, use_sample_data: bool = True) -> Dict:
     
     print("\n初始化模型...")
     bert_model = MultiAspectSentimentModel(config, pooling_strategy='mean')
+    
+    model_path = t5_config.get('model_path')
+    model_name = t5_config.get('model_name', 't5-small')
+    
+    if model_path and model_path != 'null':
+        model_name_or_path = model_path
+    else:
+        model_name_or_path = model_name
+    
     t5_model = T5GenerativeModel(
-        model_name='t5-small',
+        model_name_or_path=model_name_or_path,
+        model_config=t5_config,
         knowledge_graph=knowledge_graph
     )
+    
+    print(f"  BERT模型: {config['model']['name']}")
+    print(f"  T5模型: {t5_model.model_path_used}")
+    
     tokenizer = BertTokenizer.from_pretrained(config['model']['name'])
     
     print("\n开始对比实验...")
     comparator = ModelComparison(config)
+    
+    batch_size = t5_config.get('batch_size', 8)
     
     comparison_results = comparator.compare_models(
         bert_model=bert_model,
@@ -616,7 +697,7 @@ def run_model_comparison(config: Dict, use_sample_data: bool = True) -> Dict:
         test_aspects=test_aspects,
         test_sentiments=test_sentiments,
         tokenizer=tokenizer,
-        batch_size=8
+        batch_size=batch_size
     )
     
     print("\n" + "="*60)

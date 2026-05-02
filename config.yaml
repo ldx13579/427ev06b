@@ -5,6 +5,28 @@ model:
   num_labels: 3  # 情感极性：正面、中性、负面
   dropout: 0.1
 
+# T5模型配置
+t5:
+  model_name: "t5-small"
+  model_path: null  # 自定义预训练模型路径（为null时使用model_name）
+  max_length: 128
+  max_target_length: 64
+  learning_rate: 3e-5
+  epochs: 5
+  batch_size: 8
+  
+  # 数据增强配置
+  data_augmentation:
+    enable: true
+    synonym_replace_prob: 0.2  # 同义词替换概率
+    random_sample: true  # 随机采样
+    augment_times: 2  # 每个样本增强次数
+  
+  # 零样本学习配置
+  zero_shot:
+    max_candidates: 10  # 最大候选项数量
+    use_pseudo_log_likelihood: true  # 使用伪对数似然
+
 # 数据配置
 data:
   train_path: "data/train.csv"
