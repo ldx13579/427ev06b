@@ -12,7 +12,11 @@ from src.sentiment_classification import AspectSentimentPipeline
 from src.sentiment_knowledge_base import SentimentKnowledgeBase, AdversarialSampleGenerator, DataAugmentor
 from src.adversarial_training import AdversarialTrainer, MaskingStrategyComparator
 from src.bert_crf_model import BertCrfSentimentClassifier, BertCrfForAspectExtraction
+from src.knowledge_graph import KnowledgeGraph
+from src.knowledge_enhanced_attention import KnowledgeEnhancedSentimentModel
+from src.t5_generative_model import T5GenerativeModel, T5Trainer, ModelComparison, AspectSentimentDataset
 from transformers import BertTokenizer, AutoConfig
+from torch.utils.data import DataLoader
 
 
 def load_config(config_path: str = 'config.yaml') -> Dict:
@@ -354,12 +358,283 @@ def run_adversarial_sample_demo(config: Dict) -> Dict:
     return results
 
 
+def run_knowledge_enhanced_training(config: Dict, use_sample_data: bool = True) -> Dict:
+    print("\n" + "="*60)
+    print("开始知识增强BERT模型训练")
+    print("="*60)
+    
+    from src.bert_model import MultiAspectSentimentModel
+    
+    data_processor = DataProcessor(config)
+    knowledge_graph = KnowledgeGraph()
+    
+    if use_sample_data:
+        print("使用示例数据...")
+        train_loader, val_loader, test_loader = data_processor.prepare_sample_data(num_samples=200)
+    else:
+        print("从文件加载数据...")
+        train_loader, val_loader, test_loader = data_processor.prepare_data(
+            train_path=config['data']['train_path'],
+            val_path=config['data']['val_path'],
+            test_path=config['data']['test_path']
+        )
+    
+    print("\n初始化知识增强模型...")
+    bert_config = AutoConfig.from_pretrained(config['model']['name'])
+    model = KnowledgeEnhancedSentimentModel(
+        bert_config,
+        num_labels=config['model']['num_labels'],
+        knowledge_graph=knowledge_graph
+    )
+    
+    print("\n模型架构:")
+    print(f"  知识增强层: 将WordNet-Affect和SenticNet知识注入注意力层")
+    print(f"  知识注意力掩码: 引导模型聚焦属性词与情感词的语义关系")
+    print(f"  知识门控机制: 动态融合原始特征和知识增强特征")
+    
+    from src.train_eval import Trainer
+    trainer = Trainer(config, pooling_strategy='mean')
+    trainer.model = model
+    
+    save_dir = os.path.join(config['output']['save_dir'], 'knowledge_enhanced')
+    os.makedirs(save_dir, exist_ok=True)
+    
+    print("\n开始训练...")
+    training_history = trainer.train(
+        train_loader=train_loader,
+        val_loader=val_loader,
+        save_dir=save_dir
+    )
+    
+    test_loss, test_metrics, test_report = trainer.test(test_loader)
+    
+    print("\n" + "="*60)
+    print("知识增强模型测试结果:")
+    print("="*60)
+    print(f"测试损失: {test_loss:.4f}")
+    print(f"准确率: {test_metrics.get('accuracy', 0):.4f}")
+    print(f"精确率: {test_metrics.get('precision', 0):.4f}")
+    print(f"召回率: {test_metrics.get('recall', 0):.4f}")
+    print(f"F1分数: {test_metrics.get('f1', 0):.4f}")
+    
+    return {
+        'training_history': training_history,
+        'test_metrics': test_metrics,
+        'test_report': test_report,
+        'model': model
+    }
+
+
+def run_t5_training(config: Dict, use_sample_data: bool = True) -> Dict:
+    print("\n" + "="*60)
+    print("开始T5生成式模型训练")
+    print("="*60)
+    
+    knowledge_graph = KnowledgeGraph()
+    
+    print("\n初始化T5模型...")
+    t5_model = T5GenerativeModel(
+        model_name='t5-small',
+        knowledge_graph=knowledge_graph
+    )
+    
+    print("\n模型架构:")
+    print(f"  生成式框架: 将属性抽取和情感分类统一为文本生成任务")
+    print(f"  输入格式: '分析情感: {text}'")
+    print(f"  输出格式: '属性1:情感1 | 属性2:情感2 | ...'")
+    print(f"  知识注入: 将WordNet-Affect和SenticNet知识注入编码器")
+    print(f"  零样本支持: 可识别训练中未见的属性词")
+    
+    print("\n准备数据集...")
+    sample_texts = [
+        "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。",
+        "餐厅的环境很好，服务态度也很棒，不过菜品味道一般。",
+        "这个笔记本电脑的性能很强劲，散热也不错，价格有点贵。",
+        "酒店的房间很干净，床也很舒服，就是隔音效果不太好。",
+        "这款衣服的面料很柔软，穿着也很舒适，就是款式有点旧。",
+    ] * 40
+    
+    sample_aspect_sentiments = [
+        {'aspects': ['屏幕', '拍照效果', '电池续航'], 'sentiments': [2, 2, 0]},
+        {'aspects': ['环境', '服务态度', '菜品味道'], 'sentiments': [2, 2, 1]},
+        {'aspects': ['性能', '散热', '价格'], 'sentiments': [2, 2, 0]},
+        {'aspects': ['房间', '床', '隔音效果'], 'sentiments': [2, 2, 0]},
+        {'aspects': ['面料', '穿着', '款式'], 'sentiments': [2, 2, 0]},
+    ] * 40
+    
+    dataset = AspectSentimentDataset(
+        texts=sample_texts,
+        aspect_sentiments=sample_aspect_sentiments,
+        tokenizer=t5_model.tokenizer,
+        max_length=128,
+        max_target_length=64
+    )
+    
+    train_size = int(0.8 * len(dataset))
+    val_size = len(dataset) - train_size
+    
+    from torch.utils.data import random_split
+    train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
+    
+    train_loader = DataLoader(train_dataset, batch_size=8, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=8, shuffle=False)
+    
+    trainer = T5Trainer(t5_model, config)
+    
+    save_dir = os.path.join(config['output']['save_dir'], 't5_generative')
+    os.makedirs(save_dir, exist_ok=True)
+    
+    print("\n开始训练...")
+    results = trainer.train(
+        train_loader=train_loader,
+        val_loader=val_loader,
+        epochs=config['training']['epochs'],
+        learning_rate=3e-5,
+        save_dir=save_dir
+    )
+    
+    print("\n" + "="*60)
+    print("T5生成式模型训练完成!")
+    print("="*60)
+    print(f"最佳验证损失: {results['best_val_loss']:.4f}")
+    
+    print("\n训练历史:")
+    for history in results['training_history']:
+        print(f"  Epoch {history['epoch']}: 训练损失={history['train_loss']:.4f}, 验证损失={history['val_loss']:.4f}")
+    
+    return {
+        'training_results': results,
+        'model': t5_model,
+        'trainer': trainer
+    }
+
+
+def run_t5_inference(config: Dict, text: Optional[str] = None) -> Dict:
+    print("\n" + "="*60)
+    print("T5生成式模型推理演示")
+    print("="*60)
+    
+    knowledge_graph = KnowledgeGraph()
+    t5_model = T5GenerativeModel(
+        model_name='t5-small',
+        knowledge_graph=knowledge_graph
+    )
+    
+    if text is None:
+        text = "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。"
+    
+    print(f"\n输入文本: {text}")
+    print(f"\n开始分析...")
+    
+    result = t5_model.analyze_text(text)
+    
+    print("\n" + "-"*60)
+    print("分析结果:")
+    print("-"*60)
+    print(f"生成的文本: {result['generated_text']}")
+    print(f"抽取的属性: {result['aspects']}")
+    print(f"情感极性ID: {result['sentiments']}")
+    print(f"情感极性标签: {result['sentiment_labels']}")
+    
+    print("\n" + "="*60)
+    print("零样本学习演示")
+    print("="*60)
+    
+    unseen_text = "这款新手机的触控很灵敏，音质也很好，就是GPS定位不太准。"
+    print(f"\n输入文本 (包含未见属性): {unseen_text}")
+    
+    zero_shot_result = t5_model.zero_shot_analyze(
+        unseen_text,
+        candidate_aspects=['触控', '音质', 'GPS定位', '屏幕', '电池']
+    )
+    
+    print(f"\n零样本分析结果:")
+    print(f"识别的属性: {zero_shot_result['aspects']}")
+    print(f"情感极性: {zero_shot_result['sentiment_labels']}")
+    
+    print(f"\n候选属性分数:")
+    for aspect, scores in zero_shot_result['candidate_scores'].items():
+        print(f"  {aspect}: 分数={scores['score']:.4f}, 情感={scores['sentiment']}")
+    
+    return {
+        'regular_analysis': result,
+        'zero_shot_analysis': zero_shot_result
+    }
+
+
+def run_model_comparison(config: Dict, use_sample_data: bool = True) -> Dict:
+    print("\n" + "="*60)
+    print("模型对比实验: BERT vs T5")
+    print("="*60)
+    
+    from src.bert_model import MultiAspectSentimentModel
+    from transformers import BertTokenizer
+    
+    knowledge_graph = KnowledgeGraph()
+    
+    print("\n准备测试数据...")
+    
+    test_texts = [
+        "这款手机的屏幕很清晰，拍照效果也不错，就是电池续航有点差。",
+        "餐厅的环境很好，服务态度也很棒，不过菜品味道一般。",
+        "这个笔记本电脑的性能很强劲，散热也不错，价格有点贵。",
+        "酒店的房间很干净，床也很舒服，就是隔音效果不太好。",
+        "这款衣服的面料很柔软，穿着也很舒适，就是款式有点旧。",
+    ] * 10
+    
+    test_aspects = [
+        ["屏幕", "拍照效果", "电池续航"],
+        ["环境", "服务态度", "菜品味道"],
+        ["性能", "散热", "价格"],
+        ["房间", "床", "隔音效果"],
+        ["面料", "穿着", "款式"],
+    ] * 10
+    
+    test_sentiments = [
+        [2, 2, 0],
+        [2, 2, 1],
+        [2, 2, 0],
+        [2, 2, 0],
+        [2, 2, 0],
+    ] * 10
+    
+    print("\n初始化模型...")
+    bert_model = MultiAspectSentimentModel(config, pooling_strategy='mean')
+    t5_model = T5GenerativeModel(
+        model_name='t5-small',
+        knowledge_graph=knowledge_graph
+    )
+    tokenizer = BertTokenizer.from_pretrained(config['model']['name'])
+    
+    print("\n开始对比实验...")
+    comparator = ModelComparison(config)
+    
+    comparison_results = comparator.compare_models(
+        bert_model=bert_model,
+        t5_model=t5_model,
+        test_texts=test_texts,
+        test_aspects=test_aspects,
+        test_sentiments=test_sentiments,
+        tokenizer=tokenizer,
+        batch_size=8
+    )
+    
+    print("\n" + "="*60)
+    print("对比实验报告:")
+    print("="*60)
+    print(comparison_results['report'])
+    
+    return comparison_results
+
+
 def main():
-    parser = argparse.ArgumentParser(description='基于BERT的方面级情感分析 (增强版)')
+    parser = argparse.ArgumentParser(description='基于BERT的方面级情感分析 (完整增强版)')
     parser.add_argument('--config', type=str, default='config.yaml', help='配置文件路径')
     parser.add_argument('--mode', type=str, default='train', 
                        choices=['train', 'compare', 'infer', 'batch_infer',
-                                'adv_train', 'mask_compare', 'adv_demo'],
+                                'adv_train', 'mask_compare', 'adv_demo',
+                                'knowledge_train', 't5_train', 't5_infer',
+                                'model_compare'],
                        help='运行模式: \n'
                             '  train: 训练单模型\n'
                             '  compare: 对比池化策略\n'
@@ -367,7 +642,11 @@ def main():
                             '  batch_infer: 批量推理\n'
                             '  adv_train: 对抗训练 (FGM/PGD)\n'
                             '  mask_compare: 掩码策略对比\n'
-                            '  adv_demo: 对抗样本生成演示')
+                            '  adv_demo: 对抗样本生成演示\n'
+                            '  knowledge_train: 知识增强BERT训练\n'
+                            '  t5_train: T5生成式模型训练\n'
+                            '  t5_infer: T5模型推理演示\n'
+                            '  model_compare: BERT vs T5模型对比')
     parser.add_argument('--pooling', type=str, default='mean',
                        choices=['mean', 'max', 'attention'],
                        help='池化策略: mean(均值池化), max(最大值池化), attention(注意力池化)')
@@ -421,6 +700,18 @@ def main():
     
     elif args.mode == 'adv_demo':
         run_adversarial_sample_demo(config)
+    
+    elif args.mode == 'knowledge_train':
+        run_knowledge_enhanced_training(config, use_sample_data=args.use_sample)
+    
+    elif args.mode == 't5_train':
+        run_t5_training(config, use_sample_data=args.use_sample)
+    
+    elif args.mode == 't5_infer':
+        run_t5_inference(config, text=args.text)
+    
+    elif args.mode == 'model_compare':
+        run_model_comparison(config, use_sample_data=args.use_sample)
 
 
 if __name__ == '__main__':
